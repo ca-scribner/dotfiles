@@ -25,7 +25,7 @@ install-all: install-cli install-dev install-desktop install-chainguard install-
     @echo "  Log out and back in for docker group + zsh to take effect"
 
 # Essential command-line tools for any machine
-install-cli: install-cli-apt-packages install-zsh install-atuin install-claude install-claude-config install-uv install-fnm install-fzf install-fd install-eza install-lazygit install-delta install-diff-so-fancy install-yq install-git-fuzzy install-rtk install-tailscale
+install-cli: install-cli-apt-packages install-zsh install-atuin install-claude install-claude-config install-or-update-egm install-uv install-fnm install-fzf install-fd install-eza install-lazygit install-delta install-diff-so-fancy install-yq install-git-fuzzy install-rtk install-tailscale
 
 # Development runtimes and tooling
 install-dev: install-dev-apt-packages install-go install-docker install-homebrew install-ghcli install-gcloud install-terraform install-k3d install-kubectl install-crane install-cue install-dive install-gitsign install-yam install-cargo
@@ -96,6 +96,59 @@ install-claude-config: install-claude
     else
         "$REPO/main/install.sh" --mode personal
     fi
+
+# Elephant-Goldfish Model: Claude plugin for designing specs and reviewing them
+# with fresh-context agents. Loads from ~/.claude/skills as egm@skills-dir.
+# https://github.com/google/elephant-goldfish-model
+# Pinned to a commit whose content was security-reviewed, because updates bring
+# new agent instructions. To update: `just egm-upstream-diff`, review, bump egm_ref.
+egm_ref := "a05c9c7c53e92188ba2c10f8f63a59eab19a2572"
+
+install-or-update-egm: install-claude
+    #!/bin/bash
+    set -euo pipefail
+    REPO="$HOME/code/elephant-goldfish-model"
+    LINK="$HOME/.claude/skills/egm"
+    PIN="{{egm_ref}}"
+    if [ ! -d "$REPO" ]; then
+        git clone --bare https://github.com/google/elephant-goldfish-model.git "$REPO"
+        git -C "$REPO" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+        git -C "$REPO" fetch origin --quiet
+        git -C "$REPO" worktree add "$REPO/main" main
+    fi
+    if ! git -C "$REPO" cat-file -e "$PIN^{commit}" 2>/dev/null; then
+        git -C "$REPO" fetch origin --quiet
+    fi
+    if [ ! -d "$REPO/installed" ]; then
+        git -C "$REPO" worktree add --detach "$REPO/installed" "$PIN"
+    fi
+    CURRENT=$(git -C "$REPO/installed" rev-parse HEAD)
+    if [ "$CURRENT" = "$PIN" ]; then
+        echo "egm ${PIN:0:7} is up to date"
+    else
+        # The pin only moves forward, so a stale justfile never rolls back a newer reviewed install.
+        if ! git -C "$REPO" merge-base --is-ancestor "$CURRENT" "$PIN"; then
+            echo "egm: pin ${PIN:0:7} is not ahead of installed ${CURRENT:0:7}; not changing it" >&2
+            exit 1
+        fi
+        git -C "$REPO/installed" checkout --quiet --detach "$PIN"
+        echo "egm updated ${CURRENT:0:7} -> ${PIN:0:7}; start a new Claude session to load it"
+    fi
+    if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
+        echo "egm: $LINK exists and is not a symlink; leaving it alone" >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$LINK")"
+    ln -sfn "$REPO/installed" "$LINK"
+
+# Shows upstream EGM changes since the pinned commit, to review before bumping egm_ref.
+egm-upstream-diff:
+    #!/bin/bash
+    set -euo pipefail
+    REPO="$HOME/code/elephant-goldfish-model"
+    git -C "$REPO" fetch origin --quiet
+    git -C "$REPO" log --oneline "{{egm_ref}}..origin/main"
+    git -C "$REPO" diff --stat "{{egm_ref}}..origin/main"
 
 install-uv:
     #!/bin/bash
