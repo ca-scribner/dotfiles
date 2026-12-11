@@ -1,0 +1,10 @@
+[Unit]
+Description=Clear the Go build and module caches
+# Machines without Go skip the job instead of failing it.
+ConditionPathExists=/usr/local/go/bin/go
+
+[Service]
+Type=oneshot
+# Neither cache has a size cap, and together they grew past 140 GB. Both refill
+# on demand, so clearing them costs only a slower first build and re-downloads.
+ExecStart=/usr/local/go/bin/go clean -cache -modcache

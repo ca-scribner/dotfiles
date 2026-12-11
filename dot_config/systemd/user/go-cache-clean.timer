@@ -1,0 +1,10 @@
+[Unit]
+Description=Clear the Go caches weekly, before they fill the disk
+
+[Timer]
+OnCalendar=Sun 21:00
+# Run once on wake if the laptop slept through Sunday evening.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

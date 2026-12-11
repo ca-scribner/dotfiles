@@ -902,4 +902,4 @@ configure-timers:
     # Each service skips itself on a machine without the repo it works on, so
     # enabling every timer is safe everywhere.
     systemctl --user daemon-reload
-    systemctl --user enable --now mono-main-pull.timer claude-config-sync.timer
+    systemctl --user enable --now mono-main-pull.timer claude-config-sync.timer go-cache-clean.timer
