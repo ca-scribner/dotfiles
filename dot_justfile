@@ -21,11 +21,12 @@ install-all: install-cli install-dev install-desktop install-chainguard install-
     @echo "  ssh-keygen -t ed25519-sk -C 'ca.scribner+1@gmail.com'"
     @echo "  chainctl auth login"
     @echo "  ramp auth login"
+    @echo "  codex login"
     @echo "  gnome-extensions enable 'tilingshell@ferrarodomenico.com' (after logout/login)"
     @echo "  Log out and back in for docker group + zsh to take effect"
 
 # Essential command-line tools for any machine
-install-cli: install-cli-apt-packages install-zsh install-atuin install-claude install-claude-config install-or-update-egm install-uv install-fnm install-fzf install-fd install-eza install-lazygit install-delta install-diff-so-fancy install-yq install-git-fuzzy install-rtk install-tailscale
+install-cli: install-cli-apt-packages install-zsh install-atuin install-claude install-codex install-claude-config install-or-update-egm install-uv install-fnm install-fzf install-fd install-eza install-lazygit install-delta install-diff-so-fancy install-yq install-git-fuzzy install-rtk install-tailscale
 
 # Development runtimes and tooling
 install-dev: install-dev-apt-packages install-go install-docker install-homebrew install-ghcli install-gcloud install-terraform install-k3d install-kubectl install-crane install-cue install-dive install-gitsign install-yam install-cargo
@@ -76,6 +77,15 @@ install-claude:
     set -euo pipefail
     if command -v claude &>/dev/null; then echo "claude already installed"; exit 0; fi
     curl -fsSL https://claude.ai/install.sh | bash
+
+# OpenAI's coding agent CLI. It installs to ~/.local/bin and updates itself.
+# https://github.com/openai/codex
+install-codex:
+    #!/bin/bash
+    set -euo pipefail
+    if command -v codex &>/dev/null; then echo "codex already installed"; exit 0; fi
+    # Skip the installer's "Start Codex now?" prompt so install-all runs unattended
+    curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
 
 # Personal Claude config (skills, commands, knowledgebases, settings), symlinked
 # from the private ca-scribner/claude-config repo (bare + worktree per convention).
