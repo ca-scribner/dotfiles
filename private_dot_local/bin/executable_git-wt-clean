@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="${GIT_WT_CLEAN_ROOT:-$HOME/code}"
+min_age_days="${GIT_WT_CLEAN_MIN_AGE_DAYS:-3}"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--all] [--dry-run] [--yes]
+
+Remove worktrees that hold no unique work, along with their local branches.
+
+A worktree is removed when it has no uncommitted changes, no untracked files,
+no running process inside it, and one of these holds:
+  - your PR for its branch on origin is merged or closed, and every commit on
+    it is on a remote or part of that PR;
+  - it has no PR, its tip is already in origin's default branch, and it was
+    created at least ${min_age_days} days ago (set GIT_WT_CLEAN_MIN_AGE_DAYS).
+Everything else is kept and listed with the reason. The main worktree is
+always kept. Ignored files, such as build output, are deleted with the worktree.
+The script does not fetch, so a stale origin only makes it keep more.
+
+Run it from inside a repo, or pass --all.
+
+Options:
+  --all        Sweep every bare repo directly under ${root}
+               (set GIT_WT_CLEAN_ROOT to change the directory)
+  --dry-run    List what would be removed, and remove nothing
+  --yes        Remove without asking
+  -h, --help   Show this help
+EOF
+    exit "${1:-0}"
+}
+
+all=0 dry_run=0 yes=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --all) all=1 ;;
+        --dry-run) dry_run=1 ;;
+        --yes) yes=1 ;;
+        -h|--help) usage 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage 1 ;;
+    esac
+    shift
+done
+
+# owner/repo of a GitHub remote URL, or nothing for any other host. Reads the
+# raw config so a url.insteadOf rewrite does not hide the GitHub slug.
+origin_slug() {
+    local url
+    url="$(git -C "$1" config --get remote.origin.url || true)"
+    case "$url" in
+        git@github.com:*|ssh://git@github.com/*|https://github.com/*) ;;
+        *) return 0 ;;
+    esac
+    url="${url#git@github.com:}"
+    url="${url#ssh://git@github.com/}"
+    url="${url#https://github.com/}"
+    echo "${url%.git}"
+}
+
+# True when nothing on the worktree's HEAD would be lost by deleting it: every
+# commit is on a remote-tracking ref, or HEAD is in the PR's head. GitHub keeps
+# a PR's head after its branch is deleted, which a squash merge often does.
+commits_safe() {
+    local wt="$1" pr_oid="$2"
+    [[ -z "$(git -C "$wt" rev-list -n 1 HEAD --not --remotes)" ]] && return 0
+    [[ "$(git -C "$wt" rev-parse HEAD)" == "$pr_oid" ]] && return 0
+    git -C "$wt" merge-base --is-ancestor HEAD "$pr_oid" 2>/dev/null
+}
+
+# Working directories of every process we can see, so a worktree that a
+# session, shell or editor is still inside is never pulled out from under it.
+mapfile -t process_cwds < <(
+    for c in /proc/[0-9]*/cwd; do readlink "$c" 2>/dev/null || true; done | sort -u
+)
+
+in_use() {
+    local cwd
+    for cwd in "${process_cwds[@]}"; do
+        [[ "$cwd" == "$1" || "$cwd" == "$1"/* ]] && return 0
+    done
+    return 1
+}
+
+# Git writes a worktree's gitdir file once, when the worktree is created. Other
+# files in that admin directory change on every index write.
+age_days() {
+    local admin
+    admin="$(git -C "$1" rev-parse --absolute-git-dir)"
+    echo $(( ($(date +%s) - $(stat -c %Y "$admin/gitdir")) / 86400 ))
+}
+
+# Plan rows, one per worktree: action, repo, worktree path, branch, reason.
+plan_action=() plan_repo=() plan_path=() plan_branch=() plan_reason=()
+errors=0
+
+add_row() {
+    plan_action+=("$1") plan_repo+=("$2") plan_path+=("$3") plan_branch+=("$4") plan_reason+=("$5")
+}
+
+plan_repo() {
+    local repo="$1" slug default_branch
+    slug="$(origin_slug "$repo")"
+    if [[ -z "$slug" ]]; then
+        echo "Skipping ${repo}: origin is not a GitHub repo" >&2
+        return 0
+    fi
+    default_branch="$(git -C "$repo" symbolic-ref --short HEAD 2>/dev/null || echo main)"
+
+    # One call per repo instead of one per worktree. Only the operator's own
+    # PRs count, since anyone else may reuse a branch name.
+    local prs
+    if ! prs="$(gh pr list --repo "$slug" --author @me --state all --limit 1000 \
+            --json headRefName,state,number,headRefOid \
+            --jq '.[] | [.headRefName, .state, (.number|tostring), .headRefOid] | @tsv')"; then
+        echo "Skipping ${repo}: could not list PRs for ${slug}" >&2
+        errors=$((errors + 1))
+        return 0
+    fi
+
+    # A reused branch name can have several PRs. An open one means the work is
+    # live; otherwise the newest PR decides.
+    declare -A pr_state=() pr_number=() pr_oid=()
+    local b s n o
+    while IFS=$'\t' read -r b s n o; do
+        [[ -z "$b" ]] && continue
+        if [[ -n "${pr_state[$b]:-}" ]]; then
+            [[ "${pr_state[$b]}" == OPEN ]] && continue
+            [[ "$s" != OPEN ]] && (( n < pr_number[$b] )) && continue
+        fi
+        pr_state[$b]="$s" pr_number[$b]="$n" pr_oid[$b]="$o"
+    done <<<"$prs"
+
+    local path="" branch="" bare=0 locked=0 prunable=0 line
+    # Porcelain blocks end with a blank line; the trailing echo closes the last.
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*) path="${line#worktree }" ;;
+            "branch refs/heads/"*) branch="${line#branch refs/heads/}" ;;
+            bare) bare=1 ;;
+            locked*) locked=1 ;;
+            prunable*) prunable=1 ;;
+            "")
+                [[ -n "$path" ]] && (( ! bare )) && \
+                    classify "$repo" "$path" "$branch" "$locked" "$prunable" "$default_branch"
+                path="" branch="" bare=0 locked=0 prunable=0
+                ;;
+        esac
+    done < <(git -C "$repo" worktree list --porcelain; echo)
+}
+
+classify() {
+    local repo="$1" path="$2" branch="$3" locked="$4" prunable="$5" default_branch="$6"
+    local keep="keep"
+    if [[ "$branch" == "$default_branch" || "$(basename "$path")" == main ]]; then
+        add_row "$keep" "$repo" "$path" "$branch" "main worktree"; return
+    fi
+    if (( prunable )); then
+        add_row "$keep" "$repo" "$path" "$branch" "directory missing; git worktree prune clears it"; return
+    fi
+    if (( locked )); then
+        add_row "$keep" "$repo" "$path" "$branch" "locked"; return
+    fi
+    if in_use "$path"; then
+        add_row "$keep" "$repo" "$path" "${branch:--}" "in use by a running process"; return
+    fi
+    local state="" number=""
+    if [[ -n "$branch" ]]; then
+        state="${pr_state[$branch]:-}" number="${pr_number[$branch]:-}"
+    fi
+    if [[ -z "$state" ]]; then
+        classify_without_pr "$repo" "$path" "$branch" "$default_branch"; return
+    fi
+    if [[ "$state" == OPEN ]]; then
+        add_row "$keep" "$repo" "$path" "$branch" "PR #${number} open"; return
+    fi
+    if [[ -n "$(git -C "$path" status --porcelain | head -n 1)" ]]; then
+        add_row "$keep" "$repo" "$path" "$branch" "PR #${number} ${state,,}, but has local changes"; return
+    fi
+    if ! commits_safe "$path" "${pr_oid[$branch]}"; then
+        add_row "$keep" "$repo" "$path" "$branch" "PR #${number} ${state,,}, but has unpushed commits"; return
+    fi
+    add_row remove "$repo" "$path" "$branch" "PR #${number} ${state,,}"
+}
+
+# Without a PR, the only proof that nothing is lost is that origin's default
+# branch already has every commit.
+classify_without_pr() {
+    local repo="$1" path="$2" branch="$3" default_branch="$4"
+    local label="${branch:--}" what="no PR"
+    [[ -z "$branch" ]] && what="detached HEAD"
+    if ! git -C "$path" merge-base --is-ancestor HEAD "refs/remotes/origin/${default_branch}" 2>/dev/null; then
+        add_row keep "$repo" "$path" "$label" "$what"; return
+    fi
+    if [[ -n "$(git -C "$path" status --porcelain | head -n 1)" ]]; then
+        add_row keep "$repo" "$path" "$label" "${what}, nothing new committed, but has local changes"; return
+    fi
+    local age
+    age="$(age_days "$path")"
+    if (( age < min_age_days )); then
+        add_row keep "$repo" "$path" "$label" "${what}, nothing new yet, created ${age} day(s) ago"; return
+    fi
+    add_row remove "$repo" "$path" "$label" "${what}, nothing beyond origin/${default_branch}"
+}
+
+repos=()
+if (( all )); then
+    # Stop git from treating a plain directory under the root as part of a repo
+    # above it.
+    export GIT_CEILING_DIRECTORIES="$root"
+    for d in "$root"/*/; do
+        d="${d%/}"
+        [[ "$(git -C "$d" rev-parse --is-bare-repository 2>/dev/null)" == true ]] && repos+=("$d")
+    done
+else
+    repos+=("$(git rev-parse --path-format=absolute --git-common-dir)")
+fi
+
+for repo in "${repos[@]}"; do
+    plan_repo "$repo"
+done
+
+{
+    printf 'ACTION\tBRANCH\tWORKTREE\tREASON\n'
+    for i in "${!plan_action[@]}"; do
+        printf '%s\t%s\t%s\t%s\n' "${plan_action[$i]}" "${plan_branch[$i]}" \
+            "${plan_path[$i]#"$root"/}" "${plan_reason[$i]}"
+    done
+} | column -t -s $'\t'
+to_remove=0
+for a in "${plan_action[@]}"; do [[ "$a" == remove ]] && to_remove=$((to_remove + 1)); done
+
+if (( to_remove == 0 )); then
+    echo "Nothing to remove."
+    exit $(( errors > 0 ))
+fi
+if (( dry_run )); then
+    echo "Dry run: would remove ${to_remove} worktree(s)."
+    exit $(( errors > 0 ))
+fi
+if (( ! yes )); then
+    answer=""
+    read -r -p "Remove ${to_remove} worktree(s) and their local branches? [y/N] " answer || true
+    if [[ ! "$answer" =~ ^[Yy](es)?$ ]]; then
+        echo "Nothing removed."
+        exit 0
+    fi
+fi
+
+for i in "${!plan_action[@]}"; do
+    [[ "${plan_action[$i]}" == remove ]] || continue
+    repo="${plan_repo[$i]}" path="${plan_path[$i]}" branch="${plan_branch[$i]}"
+    # A detached worktree has no local branch to delete.
+    if git -C "$repo" worktree remove "$path" \
+        && { [[ "$branch" == - ]] || git -C "$repo" branch -D -q "$branch"; }; then
+        echo "Removed ${path#"$root"/} (${branch})"
+    else
+        echo "Failed to remove ${path#"$root"/} (${branch})" >&2
+        errors=$((errors + 1))
+    fi
+done
+exit $(( errors > 0 ))
