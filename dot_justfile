@@ -35,7 +35,7 @@ install-dev: install-dev-apt-packages install-go install-docker install-homebrew
 install-desktop: install-desktop-apt-packages install-snap-packages install-slack install-chrome install-kitty install-sublime install-jetbrains-toolbox install-obsidian install-or-update-handy install-dconf-editor install-gnome-browser-connector install-tilingshell configure-gnome
 
 # Chainguard work-specific tools
-install-chainguard: install-chainctl install-cg-tokens install-wolfi-rc install-cosign install-hugo install-grype install-syft install-semgrep install-ramp-cli
+install-chainguard: install-chainctl install-cg-tokens install-wolfi-rc install-cosign install-hugo install-grype install-syft install-semgrep install-ramp-cli install-or-update-claude-managed-settings
 
 # OS-level configuration
 install-system: configure-swap configure-timers
@@ -886,6 +886,27 @@ install-ramp-cli: install-uv
     # Chainguard files expenses in Ramp; the file-trip-expenses Claude skill drives this CLI.
     # https://github.com/ramp-public/ramp-cli
     uv tool install git+https://github.com/ramp-public/ramp-cli.git
+
+# Chainguard's managed Claude Code policy, written to /etc/claude-code.
+# Re-run to update: it pulls main and redeploys only when the policy changed.
+# Undo with `sudo rm -r /etc/claude-code`.
+# https://github.com/chainguard-sandbox/ai-agent-managed-settings
+install-or-update-claude-managed-settings: install-claude
+    #!/bin/bash
+    set -euo pipefail
+    REPO="$HOME/code/ai-agent-managed-settings"
+    if [ ! -d "$REPO" ]; then
+        git clone --bare git@github.com:chainguard-sandbox/ai-agent-managed-settings.git "$REPO"
+        git -C "$REPO" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+        git -C "$REPO" fetch origin --quiet
+        git -C "$REPO" worktree add "$REPO/main" main
+    fi
+    git -C "$REPO/main" pull --ff-only --quiet origin main
+    WANT=$(bash "$REPO/main/scripts/policy-version.sh" "$REPO/main/mdm/deploy-linux.sh")
+    HAVE=$(cat /etc/claude-code/policy-version 2>/dev/null || echo none)
+    if [ "$WANT" = "$HAVE" ]; then echo "managed settings up to date ($HAVE)"; exit 0; fi
+    sudo bash "$REPO/main/mdm/deploy-linux.sh"
+    echo "managed settings: $HAVE -> $(cat /etc/claude-code/policy-version)"
 
 # ============================================================================
 # System configuration
